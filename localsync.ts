@@ -23,7 +23,9 @@ import { connect } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import ignore, { type Ignore } from "ignore";
+import { atomicJSON, hash, pendingName, revisionsName, type SingleIO } from './incremental.ts';
 import { openResident } from "./resident.ts";
+import { inspectRevisions } from './host-poll.ts';
 
 const HOME = homedir();
 const DIR = process.env.LOCALSYNC_DIR ?? join(HOME, ".localsync");
@@ -234,16 +236,32 @@ function portOpen(host: string, port: number) {
   });
 }
 
+// Never use a peer-provided admin address. Inspection is local to our own server.
+let inspectionPort = 0;
+let checkpoint = ''; // in memory only; a daemon/server restart must re-confirm it
+function localAdminPort() {
+  try {
+    const probe = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+    const port = probe.port;
+    probe.stop(true);
+    return port;
+  } catch { return 0; }
+}
+
 async function superviseServer(ip: string, dns: string) {
   await ensureSubduction();
   let backoff = 1000;
+  let allowInspection = true;
   const startOne = async () => {
     // Our readiness check is "the port answers", so a stale server (or anything
     // else) on the port would pass it. Say so instead of looking healthy.
-    if (await portOpen(ip, PORT)) log(`port ${ip}:${PORT} is already in use by another process; not starting a second server`);
+    const occupied = await portOpen(ip, PORT);
+    const admin = allowInspection && !occupied ? localAdminPort() : 0;
+    let ready = false;
+    if (occupied) log(`port ${ip}:${PORT} is already in use by another process; not starting a second server`);
     const child = spawn(
       SUBDUCTION,
-      ["server", "--key-file", SERVER_KEY, "--auth", "open", "--socket", `${ip}:${PORT}`, "--data-dir", SERVER_DATA, "--service-name", `${dns}:${PORT}`],
+      ["server", "--key-file", SERVER_KEY, "--auth", "open", "--socket", `${ip}:${PORT}`, "--data-dir", SERVER_DATA, "--service-name", `${dns}:${PORT}`, ...(admin ? ['--admin-addr', `127.0.0.1:${admin}`] : [])],
       // Subduction logs every connection at info level: megabytes per hour.
       { stdio: "inherit", env: { ...process.env, NO_COLOR: "1", RUST_LOG: process.env.RUST_LOG ?? "warn" } },
     );
@@ -251,12 +269,17 @@ async function superviseServer(ip: string, dns: string) {
     process.once("exit", stop);
     child.on("exit", (code) => {
       process.off("exit", stop);
+      inspectionPort = 0;
+      checkpoint = '';
+      if (admin && !ready) allowInspection = false; // old binary or admin bind failure: still serve sync
       log(`subduction exited (${code}); restarting in ${backoff}ms`);
       setTimeout(startOne, backoff);
       backoff = Math.min(backoff * 2, 60000);
     });
     for (let i = 0; i < 40 && !(await portOpen(ip, PORT)); i++) await Bun.sleep(250);
-    if (await portOpen(ip, PORT)) {
+    if (child.exitCode === null && await portOpen(ip, PORT)) {
+      ready = true;
+      inspectionPort = admin;
       backoff = 1000;
       log(`subduction listening on ws://${dns}:${PORT} (bound ${ip})`);
     }
@@ -543,6 +566,42 @@ function pushworkSync(): Promise<void> {
   });
 }
 
+const journal = join(STORE, '.pushwork', pendingName);
+const enrolled = join(STORE, '.pushwork', revisionsName);
+let watchKey: string | undefined; // '*' means ambiguous: scan instead
+
+function singleIO(base: Listing): SingleIO {
+  function paths(key: string) {
+    if (!current.some(e => e.name === nameOf(key)) || key.endsWith(LINK) || ignored(key) ||
+        key.split('/').some(p => !p || p === '.' || p === '..' || p.includes('\0') || p === IGNORE_FILE || skipName(p))) return;
+    const rel = homeRel(key);
+    if (throughLink(HOME, rel) || throughLink(FILES, key)) return;
+    const home = join(HOME, rel), store = join(FILES, key);
+    if (lstatSync(home, { throwIfNoEntry: false })?.isFile() && lstatSync(store, { throwIfNoEntry: false })?.isFile()) return { home, store };
+  }
+  return {
+    read(key) {
+      const p = paths(key), baseline = base.get(key);
+      if (p && baseline?.startsWith('F:')) return { input: readFileSync(p.home), base: baseline.slice(2), store: hash(readFileSync(p.store)) };
+    },
+    install(key, expected, result) {
+      const p = paths(key);
+      if (!p) throw Error('single-file destination changed; refusing write');
+      const before = hash(readFileSync(p.home)), after = hash(result);
+      if (before !== expected && before !== after) {
+        backupStamp = new Date().toISOString().replace(/[:.]/g, '-');
+        backup(key); // retain a new local edit made while this worker was exchanging revisions
+      }
+      const tmp = `${p.store}${TMP}-${process.pid}`;
+      writeFileSync(tmp, result, { mode: statSync(p.store).mode & 0o777 });
+      renameSync(tmp, p.store);
+      if (before !== after) toHome(key, 'F:' + after);
+      base.set(key, 'F:' + after);
+      atomicJSON(BASELINE, Object.fromEntries(base));
+    },
+  };
+}
+
 let busy = false;
 let pending: string | undefined;
 let worker: ReturnType<typeof spawn> | undefined;
@@ -561,6 +620,21 @@ function capLog() {
   } catch {}
 }
 
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => cycle("poll"), POLL_MS);
+}
+
+// Include the store and control files: registry-only changes don't appear in the home listing.
+function pollToken(digest: string, files: Listing) {
+  const hash = new Bun.CryptoHasher('sha256').update(digest);
+  hash.update(JSON.stringify([...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
+  for (const path of [REGISTRY, PATHS, BASELINE, join(STORE, '.pushwork/config.json'), join(STORE, '.pushwork/localsync-disk.json')]) {
+    hash.update(existsSync(path) ? JSON.stringify(readFileSync(path, 'utf8')) : 'null');
+  }
+  return hash.digest('hex');
+}
+
 async function cycle(reason: string) {
   if (busy) {
     if (!pending || reason !== "watch") pending = reason;
@@ -576,22 +650,68 @@ async function cycle(reason: string) {
       return;
     }
     mkdirSync(FILES, { recursive: true });
+    const inspect = inspectionPort ? () => inspectRevisions(SUBDUCTION, inspectionPort) : undefined;
     const hadOps = existsSync(OPS);
+    if (existsSync(journal) || (reason === 'watch' && watchKey && watchKey !== '*' && !hadOps && existsSync(enrolled))) {
+      current = activeEntries();
+      loadRules(current);
+      const baseline = loadBaseline() ?? new Map();
+      const io = singleIO(baseline);
+      const recovery = existsSync(journal);
+      const file = watchKey && watchKey !== '*' ? io.read(watchKey) : undefined;
+      if (!recovery && file && file.store === file.base && hash(file.input) === file.base) {
+        if (checkpoint) process.send?.(checkpoint);
+        return;
+      }
+      if (recovery || file) {
+        const repo = await openResident({ root: STORE, pushworkDir: join(ROOT, 'node_modules/pushwork/dist') });
+        try {
+          const s = await repo.single(watchKey, io, inspect);
+          if (s) {
+            if (s.verified) process.send?.(pollToken(s.verified, baseline));
+            log(`[${reason}] ${s.recovering ? 'recovered' : 'incremental'} ${s.key} (${s.handles} documents)`);
+            if (!hadOps && (!recovery || reason === 'start' || reason === 'poll' || watchKey === s.key)) return;
+          }
+        } finally { await repo.close(); }
+      }
+    }
     applyOps();
     const base = loadBaseline() ?? new Map();
     const out = exportLocal(activeEntries(), base);
     // A watch event with nothing new (e.g. our own import) needs no network trip.
-    if (reason === "watch" && !hadOps && out.length === 0) return;
+    if (reason === "watch" && !hadOps && out.length === 0) {
+      if (checkpoint) process.send?.(checkpoint);
+      return;
+    }
     // Snapshot the whole store, then scope it with the registry as it is after
     // the sync, so a folder removed elsewhere is dropped from both sides of
     // the comparison instead of looking like a mass deletion.
     const rawBefore = listStore();
+    if (reason === 'poll' && checkpoint && !hadOps && !out.length) {
+      const revisions = inspect?.();
+      if (revisions && pollToken(revisions.digest, rawBefore) === checkpoint) {
+        process.send?.(checkpoint);
+        log('[poll] unchanged; skipped document engine');
+        return;
+      }
+    }
+    let verified: string | undefined;
     const t0 = Date.now();
-    if (reason === "manual") await pushworkSync();
+    if (reason === 'manual' && (!existsSync(enrolled) || hadOps || out.length !== 1)) await pushworkSync();
     else {
       const repo = await openResident({ root: STORE, pushworkDir: join(ROOT, "node_modules/pushwork/dist") });
       try {
-        if (!(await repo.sync()).synced) log("server did not confirm the sync yet; will retry");
+        if (!hadOps && out.length <= 1 && (reason === 'poll' || out.length === 1) && existsSync(enrolled)) {
+          const s = await repo.single(out[0], singleIO(base), inspect);
+          if (s) {
+            if (s.verified) process.send?.(pollToken(s.verified, base));
+            log(`[${reason}] incremental ${s.key} (${s.handles} documents)`);
+            return;
+          }
+        }
+        const result = await repo.sync(inspect);
+        verified = result.verified;
+        if (!result.synced) log("server did not confirm the sync yet; will retry");
       } finally { await repo.close(); }
     }
     syncMs = Date.now() - t0;
@@ -602,6 +722,7 @@ async function cycle(reason: string) {
     const after = listStore(names);
     const inn = importRemote(entries, before, after, base);
     writeFileSync(BASELINE, JSON.stringify(Object.fromEntries(after)));
+    if (verified) process.send?.(pollToken(verified, listStore()));
     if (out.length) log(`[${reason}] pushed ${summary(out)} (pushwork ${(syncMs / 1000).toFixed(1)}s)`);
     if (inn.length) log(`[${reason}] pulled ${summary(inn)}`);
   } catch (e) {
@@ -610,10 +731,7 @@ async function cycle(reason: string) {
   } finally {
     busy = false;
     capLog();
-    if (daemonMode && (!pollTimer || reason !== "watch")) {
-      clearTimeout(pollTimer);
-      pollTimer = setTimeout(() => cycle("poll"), POLL_MS);
-    }
+    if (daemonMode && (!pollTimer || reason !== "watch")) schedulePoll();
     if (pending) {
       const next = pending;
       pending = undefined;
@@ -630,12 +748,20 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 // The daemon never opens the document engine. Exiting the worker releases its WASM heap.
 function runWorker(reason: string) {
   return new Promise<void>((ok, fail) => {
-    const child = worker = spawn(process.execPath, [SELF, "_cycle", reason], {
+    const port = inspectionPort;
+    const previous = checkpoint;
+    checkpoint = ''; // crash/interrupt: never reuse the previous success
+    let next = '';
+    const key = reason === 'watch' ? watchKey : undefined;
+    if (reason === 'watch') watchKey = undefined;
+    const child = worker = spawn(process.execPath, [SELF, "_cycle", reason, String(port), previous, key || ''], {
       stdio: ["ignore", "inherit", "inherit", "ipc"],
     });
+    child.on('message', (m) => { if (typeof m === 'string' && /^[a-f0-9]{64}$/.test(m)) next = m; });
     child.once("error", fail);
     child.once("close", (code, signal) => {
       worker = undefined;
+      if (code === 0 && port && port === inspectionPort) checkpoint = next;
       if (code === 0) ok(); else fail(new Error(`sync worker exited (${signal ?? code})`));
     });
   });
@@ -660,6 +786,8 @@ function rewatch(entries: Entry[]) {
         if (only && name !== only) return;
         if (name && String(name).includes(TMP)) return; // our own temp files
         if (isDir && name && ignored(`${folder}/${name}`)) return; // e.g. a log that churns
+        const key = isDir ? (name ? `${folder}/${name}` : '*') : folder;
+        watchKey = watchKey && watchKey !== key ? '*' : key;
         onChange();
       });
       w.on("error", () => watchers.delete(p));
@@ -679,7 +807,7 @@ async function daemon() {
   const shutdown = () => { worker?.kill(); process.exit(0); };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
-  process.on("SIGUSR1", () => cycle("registry")); // sent by add/rm/map
+  process.on("SIGUSR1", () => { if (daemonMode) void cycle("registry"); }); // startup checks queued ops too
   process.on("exit", () => {
     try {
       if (readFileSync(PID, "utf8").trim() === String(process.pid)) rmSync(PID);
@@ -691,9 +819,16 @@ async function daemon() {
   if (!existsSync(join(STORE, ".pushwork/config.json"))) die(`No pushwork store at ${STORE}.`);
   log(`localsync ${config.role}: ${config.endpoint}, ${activeEntries().length} folders, debounce ${DEBOUNCE_MS}ms, poll ${POLL_MS}ms`);
 
-  rewatch(activeEntries());
+  const entries = activeEntries();
+  loadRules(entries);
+  rewatch(entries);
   daemonMode = true;
-  await cycle("start");
+  if (!existsSync(journal) && !existsSync(OPS) && loadBaseline() && existsSync(join(STORE, ".pushwork/localsync-disk.json"))) {
+    schedulePoll();
+    log("watching; startup sync deferred until a change or the first poll");
+  } else {
+    await cycle("start");
+  }
 }
 
 // ---------- CLI ----------
@@ -894,6 +1029,9 @@ switch (cmd) {
   case "_cycle":
     if (!process.connected) die("Internal sync worker requires daemon IPC.");
     process.once("disconnect", () => process.exit(1));
+    inspectionPort = Number(args[1]) || 0;
+    checkpoint = args[2] || '';
+    watchKey = args[3] || undefined;
     await cycle(args[0]);
     process.exit(0);
   case "run":

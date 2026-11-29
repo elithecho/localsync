@@ -107,10 +107,27 @@ Settings via environment: `LOCALSYNC_PORT` (18081), `LOCALSYNC_DEBOUNCE_MS`
   `~/.localsync/paths.json`, which doesn't sync.
 - The daemon uses native filesystem watches and batches local edits for 2s. A
   single worker scans and syncs, then exits to release the document history.
+  On restart, a machine with a saved baseline and disk snapshot starts watching
+  without loading document history. First syncs and queued registry changes run
+  immediately. Edits made while stopped are reconciled on the first poll or
+  sooner if another local edit triggers a sync.
   The host server stays available between cycles. Incoming changes are pulled
-  on the next local sync or a five-minute poll. Shorter polls cost more CPU and
-  memory: each sync reopens the repo, and a large history can still use GBs
-  while the worker is active.
+  on the next local sync or a five-minute poll. On the host, unchanged polls
+  scan local files and inspect the server's revision IDs without loading the
+  document engine. A full sync must first confirm the root and every file;
+  a restart, failed worker, or unavailable metadata forces re-confirmation.
+- Once a full sync has recorded file revisions, an unambiguous watch on an
+  existing regular text file can sync just that file and the VFS directory.
+  The local edit is made against the revision that produced the bytes on disk;
+  it can merge with text changes that have already arrived from a peer. A
+  revision notice in the directory lets another machine pull the file without
+  opening unrelated documents. Polls still scan the filesystem, and initial
+  enrollment, membership changes, binary files, and uncertain or missing
+  notices can require a full reconciliation. Large full syncs can still use GBs.
+- Before publishing an incremental edit, the worker saves its exact change in
+  `.pushwork/localsync-pending.json` inside the store. If the worker exits between
+  saving the file and notifying peers, startup replays that same change and
+  finishes the notification and both disk copies before retiring the journal.
 - Each sync compares the folder with what was last written to disk, not with
   the repo's live state. Otherwise a file still arriving from the other machine
   would look like a local deletion. If one machine deletes a file while the
@@ -135,6 +152,10 @@ can read and write the synced folders.** That's fine for a personal tailnet.
 On a shared tailnet, restrict port 18081 with
 [Tailscale ACLs](https://tailscale.com/kb/1018/acls) or don't use localsync.
 Don't sync folders that hold secrets you wouldn't want on every device.
+
+The host enables Subduction's read-only admin inspector on an ephemeral
+`127.0.0.1` port, never the tailnet address. Other processes on the same
+machine can read revision metadata there without authentication.
 
 ## Limits
 
