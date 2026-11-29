@@ -84,6 +84,9 @@ effect one sync later.
 | --- | --- |
 | `start` / `stop` / `restart` | Run the daemon. macOS: launchd, restarts at login. Linux/WSL: background process |
 | `status` / `logs` | Show state, or follow the log |
+| `version` | Show the installed Git revision, nearest tag if available, and local modifications |
+| `update --check` | Fetch and compare this checkout with its tracking branch without changing installed files |
+| `update` | Fast-forward a clean checkout and install locked dependencies; use `restart` afterwards if running |
 | `add <path> [--as <name>]` | Sync a folder inside `~` under a name |
 | `map <name> <path>` | Keep that folder at a different path on this machine |
 | `map <name> --skip` / `--default` | Don't sync it here / go back to the shared path |
@@ -94,9 +97,7 @@ effect one sync later.
 | `sync` | Run one sync now (daemon stopped) |
 
 Settings via environment: `LOCALSYNC_PORT` (18081), `LOCALSYNC_DEBOUNCE_MS`
-(2000), `LOCALSYNC_RESIDENT_POLL_MS` (60000), `LOCALSYNC_DIR` (`~/.localsync`).
-`LOCALSYNC_POLL_MS` (15000) and `LOCALSYNC_PUSHWORK_TIMEOUT_MS` (120000) apply
-when the daemon falls back to the pushwork CLI.
+(2000), `LOCALSYNC_POLL_MS` (300000, with `LOCALSYNC_RESIDENT_POLL_MS` accepted as a legacy alias), `LOCALSYNC_DIR` (`~/.localsync`), and `LOCALSYNC_PUSHWORK_TIMEOUT_MS` (120000 for manual CLI sync).
 
 ## How it works
 
@@ -104,11 +105,12 @@ when the daemon falls back to the pushwork CLI.
   repo. It holds a copy of each folder under its name, plus the `registry` file
   that lists each name and its default path. Each machine's own paths live in
   `~/.localsync/paths.json`, which doesn't sync.
-- The daemon keeps the pushwork repo loaded. It watches the registered folders
-  and syncs 2s after the last change, and the other machine's changes arrive as
-  events within about a second. A change typically shows up on the other
-  machine 2–4s after you save it. A check every 60s is only a safety net. Only
-  changed files are copied, and deletions sync too.
+- The daemon uses native filesystem watches and batches local edits for 2s. A
+  single worker scans and syncs, then exits to release the document history.
+  The host server stays available between cycles. Incoming changes are pulled
+  on the next local sync or a five-minute poll. Shorter polls cost more CPU and
+  memory: each sync reopens the repo, and a large history can still use GBs
+  while the worker is active.
 - Each sync compares the folder with what was last written to disk, not with
   the repo's live state. Otherwise a file still arriving from the other machine
   would look like a local deletion. If one machine deletes a file while the

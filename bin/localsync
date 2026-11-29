@@ -1,2 +1,30 @@
 #!/usr/bin/env bash
-exec bun "$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)/localsync.ts" "$@"
+set -euo pipefail
+root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+case ${1:-} in
+  version|--version|-V|update) ;;
+  *) exec bun "$root/localsync.ts" "$@" ;;
+esac
+cd "$root"
+[[ $(git rev-parse --show-toplevel) == "$root" ]] || { echo 'Not a LocalSync Git checkout.' >&2; exit 1; }
+version() {
+  local dirty=''
+  if [[ -n $(git status --porcelain) ]]; then dirty=' (local changes)'; fi
+  printf 'localsync %s [%s]%s\n' "$(git describe --tags --always HEAD)" "$(git rev-parse --short HEAD)" "$dirty"
+}
+version
+[[ $1 == update ]] || exit 0
+[[ $# == 1 || ( $# == 2 && $2 == --check ) ]] || { echo 'Usage: localsync update [--check]' >&2; exit 2; }
+branch=$(git symbolic-ref --quiet --short HEAD) || { echo 'Detached HEAD; switch to a tracking branch first.' >&2; exit 1; }
+remote=$(git config --get "branch.$branch.remote") || { echo 'No upstream configured.' >&2; exit 1; }
+if [[ $remote != . ]]; then git fetch -- "$remote"; fi
+target=$(git rev-parse --verify '@{upstream}^{commit}')
+read -r ahead behind <<< "$(git rev-list --left-right --count "HEAD...$target")"
+echo "$(git rev-parse --abbrev-ref '@{upstream}') $(git rev-parse --short "$target"): $ahead ahead, $behind behind"
+[[ ${2:-} != --check ]] || exit 0
+[[ -z $(git status --porcelain) && $ahead == 0 ]] || { echo 'Not updating a modified or locally committed checkout.' >&2; exit 1; }
+if [[ $behind != 0 ]]; then git merge --ff-only "$target"; fi
+# Also retry a failed dependency install when HEAD is already current.
+bun install --frozen-lockfile
+version
+echo 'If the daemon is running, use localsync restart to load the installed code.'

@@ -23,7 +23,7 @@ import { connect } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import ignore, { type Ignore } from "ignore";
-import { openResident, type Resident } from "./resident.ts";
+import { openResident } from "./resident.ts";
 
 const HOME = homedir();
 const DIR = process.env.LOCALSYNC_DIR ?? join(HOME, ".localsync");
@@ -43,10 +43,8 @@ const SUBDUCTION = process.env.PUSHWORK_BIN ?? join(HOME, ".local/bin/subduction
 const SUBDUCTION_RELEASE = "v0.22.0-nightly.2026-11-26";
 const PORT = Number(process.env.LOCALSYNC_PORT ?? 18081);
 const DEBOUNCE_MS = Number(process.env.LOCALSYNC_DEBOUNCE_MS ?? 2000);
-const POLL_MS = Number(process.env.LOCALSYNC_POLL_MS ?? 15000);
-// With pushwork loaded, incoming changes arrive as events; polling is only a safety net.
-const RESIDENT_POLL_MS = Number(process.env.LOCALSYNC_RESIDENT_POLL_MS ?? 60000);
-const REMOTE_DEBOUNCE_MS = 300;
+// A cold sync loads the document history. Poll remote changes only after an idle interval.
+const POLL_MS = Number(process.env.LOCALSYNC_POLL_MS ?? process.env.LOCALSYNC_RESIDENT_POLL_MS ?? 300000);
 const PUSHWORK_TIMEOUT_MS = Number(process.env.LOCALSYNC_PUSHWORK_TIMEOUT_MS ?? 120000);
 const LABEL = "dev.localsync";
 const PLIST = join(HOME, "Library/LaunchAgents", `${LABEL}.plist`);
@@ -468,10 +466,10 @@ function exportLocal(entries: Entry[], base: Listing): string[] {
   const names = new Set(entries.map((e) => e.name));
   const known = baseNames(base);
   const local = listHome(entries);
-  const store = listStore(names);
+  const store = entries.some((e) => !known.has(e.name)) ? listStore(names) : undefined;
   const changed: string[] = [];
   for (const [k, v] of local) {
-    const push = known.has(nameOf(k)) ? base.get(k) !== v : !store.has(k);
+    const push = known.has(nameOf(k)) ? base.get(k) !== v : !store?.has(k);
     if (push) (toStore(k, v), changed.push(k));
   }
   for (const k of base.keys()) if (under(k, names) && !local.has(k) && !ignored(k)) (dropFromStore(k), changed.push("-" + k));
@@ -546,7 +544,8 @@ function pushworkSync(): Promise<void> {
 }
 
 let busy = false;
-let again = false;
+let pending: string | undefined;
+let worker: ReturnType<typeof spawn> | undefined;
 let syncMs = 0;
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let daemonMode = false;
@@ -563,22 +562,38 @@ function capLog() {
 }
 
 async function cycle(reason: string) {
-  if (busy) return void (again = true);
+  if (busy) {
+    if (!pending || reason !== "watch") pending = reason;
+    return;
+  }
   busy = true;
   try {
+    if (daemonMode) {
+      await runWorker(reason);
+      const entries = activeEntries();
+      loadRules(entries);
+      rewatch(entries);
+      return;
+    }
     mkdirSync(FILES, { recursive: true });
+    const hadOps = existsSync(OPS);
     applyOps();
     const base = loadBaseline() ?? new Map();
     const out = exportLocal(activeEntries(), base);
     // A watch event with nothing new (e.g. our own import) needs no network trip.
-    if (reason === "watch" && out.length === 0) return;
+    if (reason === "watch" && !hadOps && out.length === 0) return;
     // Snapshot the whole store, then scope it with the registry as it is after
     // the sync, so a folder removed elsewhere is dropped from both sides of
     // the comparison instead of looking like a mass deletion.
     const rawBefore = listStore();
     const t0 = Date.now();
-    if (daemonMode) await residentSync();
-    else await pushworkSync();
+    if (reason === "manual") await pushworkSync();
+    else {
+      const repo = await openResident({ root: STORE, pushworkDir: join(ROOT, "node_modules/pushwork/dist") });
+      try {
+        if (!(await repo.sync()).synced) log("server did not confirm the sync yet; will retry");
+      } finally { await repo.close(); }
+    }
     syncMs = Date.now() - t0;
     const entries = activeEntries();
     loadRules(entries); // the sync may have brought a new .syncignore
@@ -586,23 +601,23 @@ async function cycle(reason: string) {
     const before = new Map([...rawBefore].filter(([k]) => under(k, names) && !ignored(k)));
     const after = listStore(names);
     const inn = importRemote(entries, before, after, base);
-    writeFileSync(BASELINE, JSON.stringify(Object.fromEntries(listStore(names))));
+    writeFileSync(BASELINE, JSON.stringify(Object.fromEntries(after)));
     if (out.length) log(`[${reason}] pushed ${summary(out)} (pushwork ${(syncMs / 1000).toFixed(1)}s)`);
     if (inn.length) log(`[${reason}] pulled ${summary(inn)}`);
-    rewatch(entries);
   } catch (e) {
+    if (!daemonMode) throw e;
     log(`[${reason}]`, (e as Error).message);
   } finally {
     busy = false;
     capLog();
-    if (again) {
-      again = false;
-      queueMicrotask(() => cycle("queued"));
-    } else if (daemonMode) {
-      // Poll once the daemon has been idle for POLL_MS, not on a fixed beat,
-      // so a slow sync never leaves it permanently busy and deaf to edits.
+    if (daemonMode && (!pollTimer || reason !== "watch")) {
       clearTimeout(pollTimer);
-      pollTimer = setTimeout(() => cycle("poll"), resident ? RESIDENT_POLL_MS : POLL_MS);
+      pollTimer = setTimeout(() => cycle("poll"), POLL_MS);
+    }
+    if (pending) {
+      const next = pending;
+      pending = undefined;
+      queueMicrotask(() => cycle(next));
     }
   }
 }
@@ -612,32 +627,18 @@ async function cycle(reason: string) {
 const watchers = new Map<string, FSWatcher>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 
-// ---------- resident pushwork (daemon only) ----------
-
-let resident: Resident | undefined;
-let remoteTimer: ReturnType<typeof setTimeout> | undefined;
-
-function onRemoteChange() {
-  clearTimeout(remoteTimer);
-  remoteTimer = setTimeout(() => cycle("remote"), REMOTE_DEBOUNCE_MS);
-}
-
-// Open on first use; after a failure, drop it so the next cycle reopens.
-async function residentSync() {
-  try {
-    if (!resident) {
-      const t0 = Date.now();
-      resident = await openResident({ root: STORE, pushworkDir: join(ROOT, "node_modules/pushwork/dist"), onRemoteChange });
-      log(`pushwork loaded (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
-    }
-    const r = await resident.sync();
-    if (!r.synced) log("server did not confirm the sync yet; will retry");
-  } catch (e) {
-    const dead = resident;
-    resident = undefined;
-    await dead?.close().catch(() => {});
-    throw e;
-  }
+// The daemon never opens the document engine. Exiting the worker releases its WASM heap.
+function runWorker(reason: string) {
+  return new Promise<void>((ok, fail) => {
+    const child = worker = spawn(process.execPath, [SELF, "_cycle", reason], {
+      stdio: ["ignore", "inherit", "inherit", "ipc"],
+    });
+    child.once("error", fail);
+    child.once("close", (code, signal) => {
+      worker = undefined;
+      if (code === 0) ok(); else fail(new Error(`sync worker exited (${signal ?? code})`));
+    });
+  });
 }
 
 function onChange() {
@@ -675,13 +676,7 @@ async function daemon() {
   const config = readConfig() ?? die("Not set up. Run `localsync start` (first machine) or `localsync repo add <url> <endpoint>`.");
   mkdirSync(DIR, { recursive: true });
   writeFileSync(PID, process.pid + "\n");
-  // Close the resident repo first so pushwork finishes writing its storage.
-  const shutdown = async () => {
-    const stop = setTimeout(() => process.exit(0), 5000);
-    await resident?.close().catch(() => {});
-    clearTimeout(stop);
-    process.exit(0);
-  };
+  const shutdown = () => { worker?.kill(); process.exit(0); };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
   process.on("SIGUSR1", () => cycle("registry")); // sent by add/rm/map
@@ -866,10 +861,23 @@ switch (cmd) {
   case "stop":
     await stop();
     break;
-  case "restart":
-    await stop();
-    start();
+  case "restart": {
+    const pid = daemonPid();
+    // Keep the launch agent registered. Bootout is asynchronous and an immediate
+    // bootstrap can fail with EIO while launchd is still unloading the old job.
+    if (pid && process.platform === "darwin" && spawnSync("launchctl", ["kill", "SIGTERM", `gui/${uid()}/${LABEL}`]).status === 0) {
+      for (let i = 0; i < 200; i++) {
+        const next = daemonPid();
+        if (next && next !== pid) { console.log(`Restarted (pid ${next})`); break; }
+        if (i === 199) die("launchd did not restart the daemon within 20s; see localsync logs.");
+        await Bun.sleep(100);
+      }
+    } else {
+      await stop();
+      start();
+    }
     break;
+  }
   case "status": {
     const c = readConfig();
     const pid = daemonPid();
@@ -883,6 +891,11 @@ switch (cmd) {
   case "logs":
     spawn("tail", ["-n", "50", "-f", LOG], { stdio: "inherit" });
     break;
+  case "_cycle":
+    if (!process.connected) die("Internal sync worker requires daemon IPC.");
+    process.once("disconnect", () => process.exit(1));
+    await cycle(args[0]);
+    process.exit(0);
   case "run":
     await daemon();
     break;
@@ -930,6 +943,8 @@ switch (cmd) {
   default:
     console.log(`localsync — sync folders under ~ between machines over Tailscale (pushwork)
 
+  localsync version            Git revision of this installation
+  localsync update [--check]   Compare or fast-forward to the tracked Git branch
   localsync start              Start the daemon (first machine: becomes the host)
   localsync stop | restart     Stop / restart it (macOS: launchd, survives login)
   localsync status | logs      State, or follow the log
